@@ -1,5 +1,14 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { ChevronDown, ChevronLeft, ChevronRight, Moon, Search, Shield, Sun } from "lucide-react";
+import { createFileRoute, Link } from "@tanstack/react-router";
+import {
+  CalendarDays,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Moon,
+  Search,
+  Shield,
+  Sun,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -422,6 +431,14 @@ function Index() {
             >
               <span className="truncate">{user ? user.name.split(" ")[0] : "Entrar"}</span>
             </button>
+            <Link
+              to="/tabela"
+              aria-label="Tabela de confrontos"
+              title="Tabela de confrontos"
+              className={cn(BTN, "size-8 shrink-0 px-0 sm:size-9")}
+            >
+              <CalendarDays className="size-4" />
+            </Link>
             <button
               type="button"
               aria-label={theme === "dark" ? "Usar tema claro" : "Usar tema escuro"}
