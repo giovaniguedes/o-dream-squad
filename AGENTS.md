@@ -28,3 +28,8 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## BR05
+- Game rules (prices, budget, formations, closing a round) live as pure functions in `src/lib/br05.ts`, tested in `src/test/br05.test.ts`; components only call them. Why: rules stay testable and UI-independent.
+- No backend: all state is in-memory React state with seeded mock data. Why: the user asked for a visual-only interface.
+- Theme is the `dark` class on `<html>` (dark is the default). Why: portaled menus and sheets must follow the theme.
