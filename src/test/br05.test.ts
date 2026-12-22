@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   FORMATIONS, FORMATION_KEYS, PLAYERS, START_CASH, autoFill, buy, clearTeam, closeRound,
-  createInitialState, mulberry32, priceOf, slotBudget, slotPositions, teamValue,
+  createInitialState, draftBuy, ensureDraft, priceOf, slotBudget, slotPositions, teamValue,
 } from "@/lib/br05";
 
 describe("BR05", () => {
@@ -39,11 +39,31 @@ describe("BR05", () => {
     expect(slotBudget(ok, 0)).toBeCloseTo(3, 2);
   });
 
+  it("rascunho nasce cópia e a abertura compra pelos preços vigentes", () => {
+    const g = autoFill(clearTeam(createInitialState()));
+    const comRascunho = ensureDraft(g, 2);
+    expect(comRascunho.drafts[2]!.lineup).toEqual(g.lineup);
+    expect(comRascunho.drafts[2]!.pristine).toBe(true);
+    // troca um jogador no rascunho por outro da mesma posição, sem mexer no caixa
+    const slot = 0;
+    const outro = PLAYERS.find((p) => p.pos === "GOL" && !comRascunho.drafts[2]!.lineup.includes(p.id))!;
+    const editado = draftBuy(comRascunho, 2, slot, outro.id);
+    expect(editado.drafts[2]!.lineup[slot]).toBe(outro.id);
+    expect(editado.drafts[2]!.pristine).toBe(false);
+    expect(editado.cash).toBe(g.cash);
+    // fecha a rodada 1 sem notas: preços não mudam; abertura mantém o time do rascunho
+    const next = closeRound(editado, {});
+    expect(next.round).toBe(2);
+    expect(next.lineup[slot]).toBe(outro.id);
+    expect(next.drafts[2]).toBeUndefined();
+    expect(next.cash + teamValue(next)).toBeCloseTo(g.cash + teamValue(g), 2);
+  });
+
   it("pontos da rodada = soma das notas do time", () => {
-    const g = createInitialState();
+    const g = autoFill(clearTeam(createInitialState()));
     const notes = Object.fromEntries(PLAYERS.map((p) => [p.id, 5 as number | null]));
     notes[g.lineup[0]!] = null;
-    const next = closeRound(g, notes, mulberry32(1));
+    const next = closeRound(g, notes);
     expect(next.round).toBe(g.round + 1);
     expect(next.history.at(-1)!.points).toBe(50);
   });

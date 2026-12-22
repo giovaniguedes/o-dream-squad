@@ -1,4 +1,7 @@
-// Regras do BR05: funções puras, sem backend. A tela só chama estas funções.
+// Regras do BR05: funções puras. A tela só chama estas funções.
+// Elencos reais em players-data.ts; notas reais chegam de /notas.json (coletor Sofascore).
+
+import { CLUBS_REAL, PLAYERS_REAL } from "./players-data";
 
 export type Pos = "GOL" | "DEF" | "MEI" | "ATA";
 export const POSITIONS: Pos[] = ["GOL", "DEF", "MEI", "ATA"];
@@ -42,9 +45,38 @@ export interface Friend {
   tag: string;
   rounds: number[];
 }
+/** Escalação antecipada de uma rodada futura: nasce copiando a rodada anterior
+ *  e só vira compra na abertura da rodada, pelos preços vigentes. */
+export interface Draft {
+  formation: FormationKey;
+  lineup: (string | null)[];
+  buy: Record<string, number>;
+  /** true enquanto o usuário não editou: acompanha a rodada de origem. */
+  pristine: boolean;
+}
+/** Escudo do time, igual ao da versão 1. */
+export interface ShieldCfg {
+  shape: "classico" | "redondo" | "quadrado" | "losango";
+  pattern: "listras" | "faixas" | "metade" | "diagonal" | "liso";
+  c1: string;
+  c2: string;
+  symbol: "iniciais" | "estrela" | "bola" | "raio" | "coroa";
+}
+
+export const DEFAULT_SHIELD: ShieldCfg = {
+  shape: "classico",
+  pattern: "listras",
+  c1: "#167a3a",
+  c2: "#ffffff",
+  symbol: "iniciais",
+};
+
 export interface GameState {
   round: number;
   teamName: string;
+  /** Sigla de até 3 letras exibida no escudo. */
+  tag: string;
+  shield: ShieldCfg;
   formation: FormationKey;
   lineup: (string | null)[];
   cash: number;
@@ -52,6 +84,9 @@ export interface GameState {
   notes: Record<string, number[]>;
   history: RoundResult[];
   friends: Friend[];
+  drafts: Record<number, Draft>;
+  /** true quando a última abertura deixou vaga por falta de caixa. */
+  ajuste?: boolean;
 }
 
 export const r1 = (n: number) => Math.round(n * 10) / 10;
@@ -68,53 +103,9 @@ export function mulberry32(seed: number) {
   };
 }
 
-export const CLUBS = [
-  "BAH", "BOT", "CAM", "CAP", "CEA", "COR", "CRU", "FLA", "FLU", "FOR",
-  "GRE", "INT", "JUV", "PAL", "RBB", "SAN", "SAO", "SPT", "VAS", "VIT",
-];
+export const CLUBS: string[] = CLUBS_REAL;
 
-const FIRST = [
-  "Alan", "Bruno", "Caio", "Danilo", "Edu", "Fábio", "Gabriel", "Hugo", "Igor", "João",
-  "Kauã", "Léo", "Marcos", "Natan", "Otávio", "Pedro", "Rafael", "Samuel", "Thiago", "Vítor",
-  "Wesley", "Yuri", "Zé", "André", "Breno", "Cauã", "Diego", "Erick", "Felipe", "Guilherme",
-  "Henrique", "Jean", "Lucas", "Matheus", "Nino", "Pablo", "Renan", "Tiago", "Vini", "Wallace",
-];
-const LAST = [
-  "Almeida", "Barros", "Cardoso", "Dias", "Esteves", "Farias", "Gomes", "Honorato", "Inácio", "Jardim",
-  "Lima", "Moura", "Nunes", "Oliveira", "Paiva", "Queiroz", "Ramos", "Sales", "Teixeira", "Uchoa",
-  "Viana", "Xavier", "Zanetti", "Araújo", "Borges", "Campos", "Duarte", "Freitas", "Guedes", "Leite",
-  "Macedo", "Neves", "Pires", "Rocha", "Santana", "Tavares", "Vieira", "Batista", "Coelho", "Mendes",
-];
-const SQUAD: Record<Pos, number> = { GOL: 2, DEF: 5, MEI: 5, ATA: 4 };
-
-function buildPlayers(): Player[] {
-  const rnd = mulberry32(2005);
-  const taken = new Set<string>();
-  const out: Player[] = [];
-  for (const club of CLUBS) {
-    for (const pos of POSITIONS) {
-      for (let i = 0; i < SQUAD[pos]; i++) {
-        let name = "";
-        do {
-          const f = FIRST[Math.floor(rnd() * FIRST.length)] ?? "Zé";
-          const l = LAST[Math.floor(rnd() * LAST.length)] ?? "Silva";
-          name = `${f} ${l}`;
-        } while (taken.has(name));
-        taken.add(name);
-        out.push({
-          id: `${club}-${pos}-${i}`,
-          name,
-          club,
-          pos,
-          base: r2(2 + Math.pow(rnd(), 1.6) * 6.5),
-        });
-      }
-    }
-  }
-  return out;
-}
-
-export const PLAYERS: Player[] = buildPlayers();
+export const PLAYERS: Player[] = PLAYERS_REAL;
 const BY_ID = new Map(PLAYERS.map((p) => [p.id, p]));
 export const getPlayer = (id: string) => BY_ID.get(id);
 
@@ -132,6 +123,19 @@ export function priceOf(id: string, notes: Record<string, number[]>): number {
 export function lastNote(id: string, notes: Record<string, number[]>): number | null {
   const n = notes[id];
   return n && n.length > 0 ? (n[n.length - 1] ?? null) : null;
+}
+
+/** Cópia viva: rascunho pristine da próxima rodada acompanha o time atual. */
+export function syncPristineDraft(g: GameState): GameState {
+  const d = g.drafts[g.round + 1];
+  if (!d || !d.pristine) return g;
+  return {
+    ...g,
+    drafts: {
+      ...g.drafts,
+      [g.round + 1]: { formation: g.formation, lineup: [...g.lineup], buy: { ...g.buy }, pristine: true },
+    },
+  };
 }
 
 export const teamValue = (g: GameState) =>
@@ -152,7 +156,7 @@ export function sell(g: GameState, slot: number): GameState {
   lineup[slot] = null;
   const buy = { ...g.buy };
   delete buy[cur];
-  return { ...g, lineup, buy, cash: r2(g.cash + priceOf(cur, g.notes)) };
+  return syncPristineDraft({ ...g, lineup, buy, cash: r2(g.cash + priceOf(cur, g.notes)) });
 }
 
 export function buy(g: GameState, slot: number, id: string): GameState {
@@ -160,11 +164,11 @@ export function buy(g: GameState, slot: number, id: string): GameState {
   if (!p || slotPositions(g.formation)[slot] !== p.pos) return g;
   if (g.lineup.includes(id)) return g;
   const price = priceOf(id, g.notes);
-  if (price > slotBudget(g, slot) + 1e-9) return g;
+  if (price > 0 && price > slotBudget(g, slot) + 1e-9) return g;
   const s = sell(g, slot);
   const lineup = [...s.lineup];
   lineup[slot] = id;
-  return { ...s, lineup, buy: { ...s.buy, [id]: price }, cash: r2(s.cash - price) };
+  return syncPristineDraft({ ...s, lineup, buy: { ...s.buy, [id]: price }, cash: r2(s.cash - price) });
 }
 
 export function clearTeam(g: GameState): GameState {
@@ -192,7 +196,7 @@ export function setFormation(g: GameState, f: FormationKey): GameState {
       delete buyMap[id];
     }
   }
-  return { ...g, formation: f, lineup, buy: buyMap, cash: r2(cash) };
+  return syncPristineDraft({ ...g, formation: f, lineup, buy: buyMap, cash: r2(cash) });
 }
 
 /** Preenche as vagas livres dividindo o caixa igualmente entre elas. */
@@ -205,43 +209,158 @@ export function autoFill(g: GameState): GameState {
   const empties = lineup.flatMap((id, i) => (id ? [] : [i]));
   empties.forEach((slot, k) => {
     const share = cash / (empties.length - k);
-    let best: Player | undefined;
-    let bestPrice = -1;
+    const pool: { p: Player; price: number }[] = [];
     for (const p of PLAYERS) {
       if (p.pos !== slots[slot] || used.has(p.id)) continue;
       const price = priceOf(p.id, g.notes);
-      if (price <= share + 1e-9 && price > bestPrice) {
-        best = p;
-        bestPrice = price;
-      }
+      if (price <= share + 1e-9) pool.push({ p, price });
     }
-    if (!best) return;
+    if (pool.length === 0) return;
+    const { p: best, price: bestPrice } = pool[Math.floor(Math.random() * pool.length)]!;
     lineup[slot] = best.id;
     buyMap[best.id] = bestPrice;
     used.add(best.id);
     cash -= bestPrice;
   });
-  return { ...g, lineup, buy: buyMap, cash: r2(cash) };
+  return syncPristineDraft({ ...g, lineup, buy: buyMap, cash: r2(cash) });
 }
 
-function gauss(rnd: () => number) {
-  return (rnd() + rnd() + rnd() + rnd() - 2) * 1.2;
+/* ================= Rascunho da próxima rodada ================= */
+
+/** Garante o rascunho da rodada: nasce copiando a escalação da rodada anterior. */
+export function ensureDraft(g: GameState, round: number): GameState {
+  if (round <= g.round || round > TOTAL_ROUNDS || g.drafts[round]) return g;
+  const prev = round - 1 === g.round ? null : g.drafts[round - 1];
+  const src = prev ?? { formation: g.formation, lineup: g.lineup, buy: g.buy };
+  return {
+    ...g,
+    drafts: {
+      ...g.drafts,
+      [round]: { formation: src.formation, lineup: [...src.lineup], buy: { ...src.buy }, pristine: true },
+    },
+  };
 }
 
-/** Notas simuladas (0 a 10) no lugar das notas reais; null = não jogou. */
-export function simulateNotes(rnd: () => number): Record<string, number | null> {
-  const out: Record<string, number | null> = {};
-  for (const p of PLAYERS) {
-    out[p.id] = rnd() < 0.72 ? r1(Math.min(10, Math.max(0, p.base + 0.3 + gauss(rnd) * 1.5))) : null;
+function withDraft(g: GameState, round: number, d: Draft): GameState {
+  return { ...g, drafts: { ...g.drafts, [round]: d } };
+}
+
+export function draftBuy(g: GameState, round: number, slot: number, id: string): GameState {
+  const d = g.drafts[round];
+  const p = getPlayer(id);
+  if (!d || !p || slotPositions(d.formation)[slot] !== p.pos) return g;
+  if (d.lineup.includes(id)) return g;
+  const lineup = [...d.lineup];
+  lineup[slot] = id;
+  return withDraft(g, round, { ...d, lineup, buy: { ...d.buy, [id]: priceOf(id, g.notes) }, pristine: false });
+}
+
+export function draftSell(g: GameState, round: number, slot: number): GameState {
+  const d = g.drafts[round];
+  const cur = d?.lineup[slot];
+  if (!d || !cur) return g;
+  const lineup = [...d.lineup];
+  lineup[slot] = null;
+  const buy = { ...d.buy };
+  delete buy[cur];
+  return withDraft(g, round, { ...d, lineup, buy, pristine: false });
+}
+
+export function draftSetFormation(g: GameState, round: number, f: FormationKey): GameState {
+  const d = g.drafts[round];
+  if (!d || f === d.formation) return g;
+  const pool: Record<Pos, string[]> = { GOL: [], DEF: [], MEI: [], ATA: [] };
+  for (const id of d.lineup) {
+    const p = id ? getPlayer(id) : undefined;
+    if (p) pool[p.pos].push(p.id);
   }
-  return out;
+  const lineup = slotPositions(f).map((pos) => pool[pos].shift() ?? null);
+  const keep = new Set(lineup.filter(Boolean));
+  const buy: Record<string, number> = {};
+  for (const [id, v] of Object.entries(d.buy)) if (keep.has(id)) buy[id] = v;
+  return withDraft(g, round, { formation: f, lineup, buy, pristine: false });
 }
 
-/** Fecha a rodada: pontos = soma das notas do time; preços viram a média das notas. */
+export function draftAutoFill(g: GameState, round: number): GameState {
+  const d = g.drafts[round];
+  if (!d) return g;
+  const slots = slotPositions(d.formation);
+  const lineup = [...d.lineup];
+  const buy = { ...d.buy };
+  const used = new Set(lineup.filter((x): x is string => !!x));
+  // Na abertura, o time anterior é vendido: o teto do rascunho é o patrimônio.
+  let remaining = r2(g.cash + teamValue(g) - lineup.reduce((a, id) => a + (id ? priceOf(id, g.notes) : 0), 0));
+  const empties = lineup.flatMap((id, i) => (id ? [] : [i]));
+  empties.forEach((slot, k) => {
+    const share = remaining / (empties.length - k);
+    const pool: { p: Player; price: number }[] = [];
+    for (const p of PLAYERS) {
+      if (p.pos !== slots[slot] || used.has(p.id)) continue;
+      const price = priceOf(p.id, g.notes);
+      if (price <= share + 1e-9) pool.push({ p, price });
+    }
+    if (pool.length === 0) return;
+    const { p: best, price: bestPrice } = pool[Math.floor(Math.random() * pool.length)]!;
+    lineup[slot] = best.id;
+    buy[best.id] = bestPrice;
+    used.add(best.id);
+    remaining = r2(remaining - bestPrice);
+  });
+  return withDraft(g, round, { ...d, lineup, buy, pristine: false });
+}
+
+export function draftClear(g: GameState, round: number): GameState {
+  const d = g.drafts[round];
+  if (!d) return g;
+  return withDraft(g, round, {
+    ...d,
+    lineup: Array.from({ length: TEAM_SIZE }, () => null),
+    buy: {},
+    pristine: false,
+  });
+}
+
+/** Abertura da rodada: vende o time anterior e compra o rascunho pelos preços
+ *  vigentes, do mais barato pro mais caro (desempate alfabético); quem não
+ *  couber no caixa fica de fora e a vaga pode ser preenchida na rodada. */
+function promoteDraft(
+  base: GameState,
+  notes: Record<string, number[]>,
+): GameState {
+  const d = base.drafts[base.round];
+  if (!d) return base;
+  let funds = r2(base.cash + base.lineup.reduce((s, id) => s + (id ? priceOf(id, notes) : 0), 0));
+  const order = d.lineup
+    .map((id, slot) => ({ id, slot }))
+    .filter((x): x is { id: string; slot: number } => !!x.id)
+    .sort((a, b) => {
+      const pa = priceOf(a.id, notes);
+      const pb = priceOf(b.id, notes);
+      return pa - pb || (getPlayer(a.id)?.name ?? "").localeCompare(getPlayer(b.id)?.name ?? "");
+    });
+  const lineup: (string | null)[] = Array.from({ length: TEAM_SIZE }, () => null);
+  const buy: Record<string, number> = {};
+  let ajuste = false;
+  for (const { id, slot } of order) {
+    const price = priceOf(id, notes);
+    if (price <= 0 || price <= funds + 1e-9) {
+      lineup[slot] = id;
+      buy[id] = price;
+      funds = r2(funds - price);
+    } else {
+      ajuste = true;
+    }
+  }
+  const drafts = { ...base.drafts };
+  delete drafts[base.round];
+  return { ...base, formation: d.formation, lineup, buy, cash: funds, drafts, ajuste };
+}
+
+/** Fecha a rodada com as notas reais da rodada (id → nota; quem não jogou fica fora do mapa).
+ *  Pontos = soma das notas do time; preços viram a média de todas as notas. */
 export function closeRound(
   g: GameState,
   roundNotes: Record<string, number | null>,
-  rnd: () => number,
 ): GameState {
   if (filled(g) < TEAM_SIZE || g.round > TOTAL_ROUNDS) return g;
   const notes: Record<string, number[]> = { ...g.notes };
@@ -254,35 +373,31 @@ export function closeRound(
       : [],
   );
   const points = r1(rows.reduce((s, r) => s + (r.note ?? 0), 0));
-  return {
+  const closed: GameState = {
     ...g,
     round: g.round + 1,
     notes,
     history: [...g.history, { round: g.round, formation: g.formation, points, rows }],
-    friends: g.friends.map((f) => ({ ...f, rounds: [...f.rounds, r1(24 + rnd() * 26)] })),
+    ajuste: false,
   };
+  return promoteDraft(closed, notes);
 }
 
 export function createInitialState(): GameState {
-  const rnd = mulberry32(1905);
-  const empty: GameState = {
+  return {
     round: 1,
     teamName: "Brasa FC",
+    tag: "BRA",
+    shield: { ...DEFAULT_SHIELD },
     formation: "4-3-3",
     lineup: Array.from({ length: TEAM_SIZE }, () => null),
     cash: START_CASH,
     buy: {},
     notes: {},
     history: [],
-    friends: [
-      { name: "Várzea United", tag: "VAR", rounds: [] },
-      { name: "Só Canelas", tag: "SCN", rounds: [] },
-      { name: "Bola Murcha FC", tag: "BMF", rounds: [] },
-      { name: "Unidos do Bar", tag: "UDB", rounds: [] },
-      { name: "Real Matismo", tag: "RMT", rounds: [] },
-    ],
+    friends: [],
+    drafts: {},
   };
-  return closeRound(autoFill(empty), simulateNotes(rnd), rnd);
 }
 
 export const fmt = (n: number, d = 2) => n.toFixed(d).replace(".", ",");
