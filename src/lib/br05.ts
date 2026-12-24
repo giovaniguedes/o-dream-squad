@@ -2,6 +2,7 @@
 // Elencos reais em players-data.ts; notas reais chegam de /notas.json (coletor Sofascore).
 
 import { CLUBS_REAL, PLAYERS_REAL } from "./players-data";
+import { FIXTURES } from "./fixtures-data";
 
 export type Pos = "GOL" | "DEF" | "MEI" | "ATA";
 export const POSITIONS: Pos[] = ["GOL", "DEF", "MEI", "ATA"];
@@ -107,7 +108,34 @@ export const CLUBS: string[] = CLUBS_REAL;
 
 export const PLAYERS: Player[] = PLAYERS_REAL;
 const BY_ID = new Map(PLAYERS.map((p) => [p.id, p]));
-export const getPlayer = (id: string) => BY_ID.get(id);
+
+/* ================= Dataset ativo (oficial × Replay 2026) =================
+ * As regras leem elenco e clubes do dataset ativo. O padrão é o oficial
+ * (2027); o Modo Replay 2026 troca o dataset pros elencos de 2026 enquanto
+ * está ligado e volta pro oficial ao desligar. PLAYERS/CLUBS seguem sendo
+ * as constantes oficiais — quem precisa do elenco vigente usa
+ * getActivePlayers()/getActiveClubs(). */
+let activePlayers: Player[] = PLAYERS;
+let activeById: ReadonlyMap<string, Player> = BY_ID;
+let activeClubs: string[] = CLUBS;
+
+/** Troca o dataset ativo; `null` volta ao oficial. */
+export function setActiveDataset(players: Player[] | null, clubs?: string[]): void {
+  if (players === null) {
+    activePlayers = PLAYERS;
+    activeById = BY_ID;
+    activeClubs = CLUBS;
+    return;
+  }
+  activePlayers = players;
+  activeById = new Map(players.map((p) => [p.id, p]));
+  activeClubs = clubs ?? [...new Set(players.map((p) => p.club))];
+}
+
+export const getActivePlayers = (): Player[] => activePlayers;
+export const getActiveClubs = (): string[] => activeClubs;
+
+export const getPlayer = (id: string) => activeById.get(id);
 
 export function slotPositions(f: FormationKey): Pos[] {
   const c = FORMATIONS[f];
@@ -199,8 +227,9 @@ export function setFormation(g: GameState, f: FormationKey): GameState {
   return syncPristineDraft({ ...g, formation: f, lineup, buy: buyMap, cash: r2(cash) });
 }
 
-/** Preenche as vagas livres dividindo o caixa igualmente entre elas. */
-export function autoFill(g: GameState): GameState {
+/** Preenche as vagas livres dividindo o caixa igualmente entre elas.
+ *  `blocked` (trava por jogo): clubes que não podem entrar no time agora. */
+export function autoFill(g: GameState, blocked?: ReadonlySet<string>): GameState {
   const slots = slotPositions(g.formation);
   const lineup = [...g.lineup];
   const buyMap = { ...g.buy };
@@ -210,8 +239,9 @@ export function autoFill(g: GameState): GameState {
   empties.forEach((slot, k) => {
     const share = cash / (empties.length - k);
     const pool: { p: Player; price: number }[] = [];
-    for (const p of PLAYERS) {
+    for (const p of activePlayers) {
       if (p.pos !== slots[slot] || used.has(p.id)) continue;
+      if (blocked?.has(p.club)) continue;
       const price = priceOf(p.id, g.notes);
       if (price <= share + 1e-9) pool.push({ p, price });
     }
@@ -281,7 +311,7 @@ export function draftSetFormation(g: GameState, round: number, f: FormationKey):
   return withDraft(g, round, { formation: f, lineup, buy, pristine: false });
 }
 
-export function draftAutoFill(g: GameState, round: number): GameState {
+export function draftAutoFill(g: GameState, round: number, blocked?: ReadonlySet<string>): GameState {
   const d = g.drafts[round];
   if (!d) return g;
   const slots = slotPositions(d.formation);
@@ -294,8 +324,9 @@ export function draftAutoFill(g: GameState, round: number): GameState {
   empties.forEach((slot, k) => {
     const share = remaining / (empties.length - k);
     const pool: { p: Player; price: number }[] = [];
-    for (const p of PLAYERS) {
+    for (const p of activePlayers) {
       if (p.pos !== slots[slot] || used.has(p.id)) continue;
+      if (blocked?.has(p.club)) continue;
       const price = priceOf(p.id, g.notes);
       if (price <= share + 1e-9) pool.push({ p, price });
     }
@@ -357,12 +388,17 @@ function promoteDraft(
 }
 
 /** Fecha a rodada com as notas reais da rodada (id → nota; quem não jogou fica fora do mapa).
- *  Pontos = soma das notas do time; preços viram a média de todas as notas. */
+ *  Pontos = soma das notas do time; preços viram a média de todas as notas.
+ *  Por padrão exige os 11 em campo (fechamento manual/oficial). O
+ *  fechamento automático do Replay 2026 passa `allowIncomplete`: lá quem
+ *  manda é a data, então a rodada fecha com o que houver — pontua quem
+ *  está escalado e as vagas vazias simplesmente não pontuam. */
 export function closeRound(
   g: GameState,
   roundNotes: Record<string, number | null>,
+  opts?: { allowIncomplete?: boolean },
 ): GameState {
-  if (filled(g) < TEAM_SIZE || g.round > TOTAL_ROUNDS) return g;
+  if ((!opts?.allowIncomplete && filled(g) < TEAM_SIZE) || g.round > TOTAL_ROUNDS) return g;
   const notes: Record<string, number[]> = { ...g.notes };
   for (const [id, n] of Object.entries(roundNotes)) {
     if (n !== null) notes[id] = [...(notes[id] ?? []), n];
@@ -398,6 +434,152 @@ export function createInitialState(): GameState {
     friends: [],
     drafts: {},
   };
+}
+
+/* ================= Tempo / temporada / trava por jogo ================= */
+
+/** Jogo com horário próprio: é o formato que o motor de tempo consome.
+ *  fixtures-data.ts (2027) só tem o carimbo nominal da rodada; o adaptador
+ *  abaixo espalha esse carimbo por todos os jogos dela. fixtures-2026.ts
+ *  já nasce neste formato, com o horário real de cada partida. */
+export interface TimedGame {
+  h: string;
+  a: string;
+  /** Início da partida (Unix, segundos). */
+  inicio: number;
+}
+export interface TimedRound {
+  round: number;
+  games: TimedGame[];
+}
+
+/** Calendário 2027 no formato do motor: cada jogo "começa" no carimbo
+ *  nominal da rodada (a CBF ainda não detalhou dia/hora por jogo). */
+export const FIXTURES_2027_TIMED: TimedRound[] = FIXTURES.map((f) => ({
+  round: f.round,
+  games: f.games.map((g) => ({ h: g.h, a: g.a, inicio: f.ts })),
+}));
+
+const roundStart = (r: TimedRound) => Math.min(...r.games.map((g) => g.inicio));
+
+/** Rodada vigente numa data, em qualquer calendário: a última cuja primeira
+ *  partida já começou; null antes da rodada 1. A data vem de fora (relógio
+ *  real ou simulado, via sim-clock.now()). Sem calendário, usa o de 2027. */
+export function roundAtDate(at: Date, fixtures: readonly TimedRound[] = FIXTURES_2027_TIMED): number | null {
+  const ts = Math.floor(at.getTime() / 1000);
+  let current: number | null = null;
+  for (const r of fixtures) {
+    if (ts >= roundStart(r)) current = r.round;
+  }
+  return current;
+}
+
+/** Uma rodada só é dada por encerrada 2h depois do apito inicial do seu
+ *  último jogo (tempo de a partida acabar e a nota sair). */
+export const ROUND_END_PAD_MS = 2 * 3600 * 1000;
+
+/** Instante (ms) em que a rodada termina no calendário: último `inicio`
+ *  + 2h. null se a rodada não está no calendário. */
+export function roundEndMs(fixtures: readonly TimedRound[], round: number): number | null {
+  const r = fixtures.find((f) => f.round === round);
+  if (!r || r.games.length === 0) return null;
+  return Math.max(...r.games.map((g) => g.inicio)) * 1000 + ROUND_END_PAD_MS;
+}
+
+/** Quantas rodadas, em sequência desde a 1, já terminaram em `at`.
+ *  A sequência para na primeira rodada ainda aberta: rodada com jogo
+ *  remarcado segura as seguintes (o fechamento é sempre em ordem). */
+export function roundsEndedBy(fixtures: readonly TimedRound[], at: Date): number {
+  const ts = at.getTime();
+  const ordered = [...fixtures].sort((a, b) => a.round - b.round);
+  let ended = 0;
+  for (const r of ordered) {
+    if (r.round !== ended + 1) break;
+    const end = roundEndMs(fixtures, r.round);
+    if (end === null || ts < end) break;
+    ended = r.round;
+  }
+  return ended;
+}
+
+/** Rodada em que o app cai ao saltar pra `at`: a primeira ainda aberta na
+ *  sequência de fechamentos (quantas já terminaram em ordem, + 1). É a
+ *  MESMA conta do fechamento automático (roundsEndedBy), então a previsão
+ *  do popup de data nunca diverge da rodada exibida depois de "Aplicar":
+ *  rodada segurada por remarcação segura as seguintes, e quando ela fecha,
+ *  as antigas com o fim já passado fecham em cascata no mesmo salto.
+ *  Antes do apito inicial da rodada 1 devolve 1 — quem chama mostra
+ *  "antes da rodada 1" nesse caso (via roundAtDate). */
+export function landingRound(fixtures: readonly TimedRound[], at: Date): number {
+  return roundsEndedBy(fixtures, at) + 1;
+}
+
+/** O que a previsão do popup de data anuncia pra um salto pra `at`:
+ *  - "before": o primeiro jogo ainda não apitou ("antes da rodada 1");
+ *  - "round": cai na rodada N (o landingRound, a mesma conta do fechamento);
+ *  - "ended": a última rodada do calendário já terminou — a temporada
+ *    encerrou, e anunciar "rodada 39" seria inventar uma rodada que
+ *    não existe. A última rodada é a maior do calendário recebido. */
+export type LandingLabel =
+  | { kind: "before" }
+  | { kind: "round"; round: number }
+  | { kind: "ended" };
+
+export function landingLabel(fixtures: readonly TimedRound[], at: Date): LandingLabel {
+  if (roundAtDate(at, fixtures) === null) return { kind: "before" };
+  const round = landingRound(fixtures, at);
+  const last = fixtures.reduce((m, f) => Math.max(m, f.round), 0);
+  return round > last ? { kind: "ended" } : { kind: "round", round };
+}
+
+/** Fecha em ordem, com as notas reais de cada uma, todas as rodadas que já
+ *  terminaram em `at` e ainda não foram pontuadas no estado. É o motor do
+ *  fechamento automático do Replay 2026 (relógio simulado + calendário e
+ *  notas de 2026): quem manda é a data, então fecha mesmo com a escalação
+ *  incompleta ou vazia — a sequência avança até a rodada da data, e é
+ *  dessa rodada (a vigente no estado) que saem a exibição e a trava. */
+export function closeEndedRounds(
+  g: GameState,
+  fixtures: readonly TimedRound[],
+  at: Date,
+  notesByRound: Record<string, Record<string, number>>,
+): GameState {
+  const ended = roundsEndedBy(fixtures, at);
+  let s = g;
+  while (s.round <= ended && s.round <= TOTAL_ROUNDS) {
+    const next = closeRound(s, notesByRound[String(s.round)] ?? {}, { allowIncomplete: true });
+    if (next === s) break;
+    s = next;
+  }
+  return s;
+}
+
+/** Trava por jogo: siglas dos times cuja partida da rodada já começou em
+ *  `at` (inicio <= at). Jogador desses times não entra nem sai da escalação
+ *  da rodada. Jogo remarcado trava só na nova data — até lá, o time segue
+ *  livre mesmo com o resto da rodada já encerrado. */
+export function lockedTeams(fixtures: readonly TimedRound[], round: number, at: Date): Set<string> {
+  const r = fixtures.find((f) => f.round === round);
+  const locked = new Set<string>();
+  if (!r) return locked;
+  const ts = at.getTime();
+  for (const g of r.games) {
+    if (g.inicio * 1000 <= ts) {
+      locked.add(g.h);
+      locked.add(g.a);
+    }
+  }
+  return locked;
+}
+
+/** O jogador está travado na rodada? (o time dele já apitou nela). */
+export function isPlayerLocked(
+  player: { club: string },
+  fixtures: readonly TimedRound[],
+  round: number,
+  at: Date,
+): boolean {
+  return lockedTeams(fixtures, round, at).has(player.club);
 }
 
 export const fmt = (n: number, d = 2) => n.toFixed(d).replace(".", ",");

@@ -1,5 +1,14 @@
 # O Dream Squad
 
+> **Estado atual (23/12/2026)** — o BR05 é um app React/TanStack rodando em https://br05.inprofessor.com.br (o texto abaixo é o briefing original do Lovable, mantido como histórico). Jogo privado: temporada oficial 2027, conta no servidor com sessão única, ponto = nota do Sofascore pura e cumulativa, preço = média das notas, caixa inicial de 50 brasas, patrimônio = caixa + valor do time (desempate da liga).
+>
+> **Bancada de teste 2026 ("Testar 2026")** — modo de teste com a temporada de 2026 (calendário e notas reais), acionado por um botão só no modal da conta: o usuário escolhe a data/hora simulada e joga 2026 sem tocar no jogo oficial (estado e liga separados, sem sincronizar com o servidor).
+> - **Trava por jogo**: escalar/remover trava no apito inicial da partida do jogador — travam só os dois times daquele jogo; quem joga mais tarde segue livre. Jogo remarcado trava na data nova.
+> - **Fechamento automático**: a rodada pontua sozinha quando o último jogo dela termina (apito + 2h); rodada com jogo remarcado segura as seguintes até fechar.
+> - **Tutorial guiado** ("Começar pelo tutorial" no popup do teste): 5 passos com passagem de tempo automática (pré-temporada → apito da R1 → fim da R1 → início da R2 → 19/02, quando a R2 fecha junto com a R3 por causa do Athletico × Corinthians remarcado). Cada passo tem objetivo obrigatório: o "Próximo" só libera ao cumprir (11/11 escalados; tocar num jogador travado; ver os pontos; trocar ou manter o time), e durante o tutorial os controles fora do roteiro (mudar data, sair, fechar rodada, ações da conta) ficam desabilitados — a única saída é "Pular tutorial". Botão desabilitado usa o cinza do tema (o verde primário é luminoso demais pra opacidade sozinha). O painel do slot mostra "Nome · no time"/"Nome · travado" pra quem já está escalado; "Escalar" só aparece em vaga livre.
+> - **A data manda no Replay**: rodada vencida fecha mesmo com escalação incompleta (vaga vazia não pontua; o fechamento manual/oficial segue exigindo os 11), e a rodada exibida e a trava seguem a rodada da data simulada. Correção do item 8 da validação: em 10/03/2026 o app mostra a rodada 4, com Flamengo/Mirassol livres (jogo remarcado pra 02/09/2026, quando travam).
+> - **Validação independente (Hermes, 23/12/2026): 21/21 itens aprovados** — isolamento do oficial, trava por jogo, fechamento automático, preços, tutorial com trilho, apresentação e regressão do jogo oficial.
+
 Crie a interface (HTML/CSS/JS em um único arquivo, só visual, sem backend) de um fantasy game de futebol brasileiro chamado BR05, inspirado na simplicidade do Cartola de 2005.
 
 

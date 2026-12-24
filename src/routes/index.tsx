@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Lock,
   Moon,
   Search,
   Shield,
@@ -21,15 +22,14 @@ import {
 } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import {
-  CLUBS,
   FORMATION_KEYS,
-  PLAYERS,
   POSITIONS,
   TEAM_SIZE,
   TOTAL_ROUNDS,
   autoFill,
   buy,
   clearTeam,
+  closeEndedRounds,
   closeRound,
   createInitialState,
   draftAutoFill,
@@ -40,13 +40,18 @@ import {
   ensureDraft,
   filled,
   fmt,
+  getActiveClubs,
+  getActivePlayers,
   getPlayer,
   lastNote,
+  lockedTeams,
+  FIXTURES_2027_TIMED,
   priceOf,
   r1,
   r2,
   seasonPoints,
   sell,
+  setActiveDataset,
   setFormation,
   signed,
   slotBudget,
@@ -60,6 +65,29 @@ import {
   type ShieldCfg,
 } from "@/lib/br05";
 import { ShieldSVG, SHAPES, PATTERNS, SYMBOLS, COLORS, TEAM_NAMES } from "@/components/shield";
+import { TestBanner, TestModal } from "@/components/sim-clock";
+import { TutorialBalloon } from "@/components/tutorial";
+import {
+  TUTORIAL_TOTAL_STEPS,
+  hasTeamChanged,
+  resetTutorialProgress,
+  setTutorialProgress,
+  setTutorialStep,
+  tutorialStepDate,
+  tutorialStepGoal,
+  useTutorialProgress,
+  useTutorialStep,
+} from "@/lib/tutorial";
+import { FIXTURES_2026 } from "@/lib/fixtures-2026";
+import { CLUBS_2026, PLAYERS_2026 } from "@/lib/players-2026";
+import { loadReplayState, saveReplayState } from "@/lib/replay";
+import {
+  clearSimulatedNow,
+  formatSimDate,
+  isSimActive,
+  setSimulatedNow,
+  useSimClock,
+} from "@/lib/sim-clock";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/")({
@@ -101,6 +129,8 @@ interface SlotView {
   price: number;
   note: number | null;
   diff: number | null;
+  /** Trava por jogo: o time do jogador já apitou nesta rodada. */
+  locked?: boolean;
 }
 
 const SAVE_KEY = "br05-ds-v1";
@@ -124,13 +154,25 @@ function loadSaved(): GameState {
 }
 
 function Index() {
-  const [g, setG] = useState<GameState>(createInitialState);
+  // Estado oficial (2027) e estado do Replay 2026 vivem separados: a tela
+  // mostra um ou outro conforme o modo, cada um persiste na sua chave e o
+  // do replay nunca é sincronizado com o servidor (ver pushState).
+  const [gOff, setGOff] = useState<GameState>(createInitialState);
+  const [gRep, setGRep] = useState<GameState>(createInitialState);
+  const [replay, setReplay] = useState(false);
+  const replayRef = useRef(false);
+  const g = replay ? gRep : gOff;
+  const setG = (next: GameState) => {
+    if (replayRef.current) setGRep(next);
+    else setGOff(next);
+  };
   const [notas, setNotas] = useState<Record<string, Record<string, number>> | null>(null);
-  const [view, setView] = useState(g.round);
+  const [notas2026, setNotas2026] = useState<Record<string, Record<string, number>> | null>(null);
+  const [view, setView] = useState(1);
 
   useEffect(() => {
     const saved = loadSaved();
-    setG(saved);
+    setGOff(saved);
     setView(saved.round);
   }, []);
   const hydrated = useRef(false);
@@ -140,17 +182,89 @@ function Index() {
       return;
     }
     try {
-      window.localStorage.setItem(SAVE_KEY, JSON.stringify(g));
+      window.localStorage.setItem(SAVE_KEY, JSON.stringify(gOff));
     } catch {
       /* armazenamento cheio/indisponível: segue sem salvar */
     }
-  }, [g]);
+  }, [gOff]);
+  useEffect(() => {
+    const rep = loadReplayState();
+    setGRep(rep);
+    // Teste já em andamento (data simulada salva): religa o Replay 2026
+    // junto, pra faixa e jogo voltarem como estavam antes do reload.
+    if (isSimActive()) {
+      setActiveDataset(PLAYERS_2026, CLUBS_2026);
+      replayRef.current = true;
+      setReplay(true);
+      setView(rep.round);
+    }
+  }, []);
+  const repHydrated = useRef(false);
+  useEffect(() => {
+    if (!repHydrated.current) {
+      repHydrated.current = true;
+      return;
+    }
+    saveReplayState(gRep);
+  }, [gRep]);
   useEffect(() => {
     fetch("/notas.json", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((j) => setNotas(j))
       .catch(() => setNotas(null));
   }, []);
+
+  const enterReplay = () => {
+    setActiveDataset(PLAYERS_2026, CLUBS_2026);
+    replayRef.current = true;
+    setReplay(true);
+    setView(gRep.round);
+  };
+  const exitReplay = () => {
+    setActiveDataset(null);
+    replayRef.current = false;
+    setReplay(false);
+    setView(gOff.round);
+  };
+  // Teste 2026 é uma coisa só: relógio simulado + Replay 2026 juntos.
+  // Começar liga os dois; sair desliga os dois e volta ao jogo oficial.
+  const startTest = (date: Date) => {
+    setSimulatedNow(date);
+    if (!replayRef.current) enterReplay();
+  };
+  const exitTest = () => {
+    setTutorialStep(null);
+    resetTutorialProgress();
+    if (replayRef.current) exitReplay();
+    clearSimulatedNow();
+  };
+  // Mini tutorial: guia passo a passo dentro do teste. Começar (ou
+  // refazer) zera o estado do replay — temporada de teste nova, limpa —
+  // e cada passo só move a data simulada; o fechamento automático e a
+  // trava, que já existem, fazem o resto. Cada passo tem um objetivo e
+  // o "Próximo" do balão só libera quando ele é cumprido; as flags de
+  // objetivo vivem no progresso (lib/tutorial) e resetam a cada troca
+  // de passo.
+  const tutorialStep = useTutorialStep();
+  const tutorialProgress = useTutorialProgress();
+  const startTutorial = () => {
+    resetTutorialProgress();
+    setGRep(createInitialState());
+    if (!replayRef.current) enterReplay();
+    setSimulatedNow(tutorialStepDate(1));
+    setTutorialStep(1);
+    setView(1);
+  };
+  const goTutorialStep = (next: number) => {
+    resetTutorialProgress();
+    setSimulatedNow(tutorialStepDate(next));
+    setTutorialStep(next);
+  };
+  /** Sai do guia (pular/continuar livre): continua no teste, sem tutorial. */
+  const endTutorial = () => {
+    setTutorialStep(null);
+    resetTutorialProgress();
+  };
   const [sel, setSel] = useState(0);
   const [tab, setTab] = useState<Pos>("GOL");
   const [sheet, setSheet] = useState(false);
@@ -158,6 +272,7 @@ function Index() {
   const [user, setUser] = useState<{ name: string; email: string } | null>(null);
   const [league, setLeague] = useState<LeagueTeam[] | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [testOpen, setTestOpen] = useState(false);
   const [teamOpen, setTeamOpen] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const [leagueTick, setLeagueTick] = useState(0);
@@ -179,11 +294,14 @@ function Index() {
     applyingRemote.current = true;
     const st: GameState = { ...createInitialState(), ...s, drafts: s.drafts ?? {} };
     versionRef.current = v;
-    setG(st);
-    setView(st.round);
+    // O estado do servidor é sempre o oficial — nunca cai no replay.
+    setGOff(st);
+    if (!replayRef.current) setView(st.round);
   };
 
   const pushState = async (state: GameState) => {
+    // Replay 2026 é uma bancada local: o estado dele nunca vai pro servidor.
+    if (replayRef.current) return;
     try {
       const r = await fetch("/api/game", {
         method: "PUT",
@@ -247,7 +365,8 @@ function Index() {
   }, [g, user]);
 
   useEffect(() => {
-    if (!user) {
+    // No Replay 2026 a liga é a do próprio replay: nada de buscar a do servidor.
+    if (!user || replay) {
       setLeague(null);
       return;
     }
@@ -261,7 +380,7 @@ function Index() {
     return () => {
       alive = false;
     };
-  }, [user, leagueTick]);
+  }, [user, leagueTick, replay]);
 
   useEffect(() => {
     if (window.localStorage.getItem("br05-tema") === "light") setTheme("light");
@@ -288,6 +407,125 @@ function Index() {
   const value = teamValue(g);
   const last = g.history[g.history.length - 1];
 
+  // Trava por jogo na rodada em edição (atual ou rascunho): quem é de time
+  // que já apitou nela, segundo o relógio (sim-clock), não entra nem sai.
+  // Com o relógio real, os jogos de 2027 estão no futuro e nada trava.
+  const sim = useSimClock();
+  const lockedNow = useMemo(
+    () => lockedTeams(replay ? FIXTURES_2026 : FIXTURES_2027_TIMED, vRound, sim.date ?? new Date()),
+    [vRound, sim, replay],
+  );
+
+  // Replay 2026: as notas reais do BR26 carregam na primeira entrada.
+  useEffect(() => {
+    if (!replay || notas2026) return;
+    let alive = true;
+    fetch("/notas-2026.json", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (alive && j) setNotas2026(j);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [replay, notas2026]);
+
+  // Replay 2026: fechamento automático — quando o instante simulado passa
+  // do fim de uma rodada (último apito + 2h), as rodadas encerradas e ainda
+  // não pontuadas fecham em ordem, com as notas reais.
+  const simMs = sim.date?.getTime() ?? null;
+  useEffect(() => {
+    if (!replay || !notas2026 || simMs === null) return;
+    setGRep((prev) => closeEndedRounds(prev, FIXTURES_2026, new Date(simMs), notas2026));
+  }, [replay, notas2026, simMs]);
+
+  // Replay em modo livre: quando o fechamento automático avança a rodada
+  // (salto de data), a visão vai junto pra rodada vigente — é dela que
+  // saem o "Rodada X de 38" e a trava por jogo. (No tutorial, quem faz
+  // isso é o efeito próprio dele, mais abaixo.)
+  useEffect(() => {
+    if (replay && tutorialStep === null) setView(gRep.round);
+  }, [replay, tutorialStep, gRep.round]);
+
+  // O replay só existe com o relógio simulado ligado: voltou ao tempo real,
+  // volta também ao jogo oficial.
+  useEffect(() => {
+    if (replay && !sim.active) exitReplay();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [replay, sim.active]);
+
+  // O tutorial só existe dentro do teste: se o relógio desligar por
+  // qualquer caminho, o tutorial encerra junto.
+  useEffect(() => {
+    if (tutorialStep !== null && !sim.active) {
+      setTutorialStep(null);
+      resetTutorialProgress();
+    }
+  }, [tutorialStep, sim.active]);
+
+  // Durante o tutorial, a tela acompanha a rodada vigente do replay:
+  // quando o fechamento automático pontua e a rodada vira, a visão vai
+  // junto pra rodada nova (o balão da etapa seguinte fala dela).
+  useEffect(() => {
+    if (tutorialStep !== null && replay) setView(gRep.round);
+  }, [tutorialStep, replay, gRep.round]);
+
+  // Passo 4 do tutorial: tira a "foto" da escalação quando o passo
+  // começa, pra detectar se o usuário fez alguma troca. Sem foto (ex.:
+  // progresso perdido num reload), tira na hora — ninguém fica preso.
+  useEffect(() => {
+    if (tutorialStep === 4 && tutorialProgress.step4Base === null) {
+      setTutorialProgress({
+        step4Base: [...gRep.lineup],
+        step4Formation: gRep.formation,
+      });
+    }
+  }, [tutorialStep, tutorialProgress.step4Base, gRep.lineup, gRep.formation]);
+
+  // Objetivo do passo atual do tutorial: o "Próximo" do balão só
+  // libera com ele cumprido. Fora do tutorial, done = true (não vale).
+  const tutorialTeamChanged = hasTeamChanged(
+    tutorialProgress.step4Base,
+    tutorialProgress.step4Formation,
+    gRep.lineup,
+    gRep.formation,
+  );
+  const tutorialGoal =
+    tutorialStep !== null
+      ? tutorialStepGoal(tutorialStep, {
+          filledCount: filled(gRep),
+          sawLock: tutorialProgress.sawLock,
+          sawPoints: tutorialProgress.sawPoints,
+          teamChanged: tutorialTeamChanged,
+          keptTeam: tutorialProgress.keptTeam,
+        })
+      : { done: true, missing: null };
+
+  /** Passo 3: leva o usuário até o resultado da rodada e marca visto. */
+  const seeTutorialPoints = () => {
+    setTutorialProgress({ sawPoints: true });
+    const el =
+      document.getElementById("detalhe-rodada") ?? document.getElementById("historico");
+    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+  const isLockedId = (id: string | null | undefined): boolean => {
+    if (!id || (!live && !draft)) return false;
+    const p = getPlayer(id);
+    return !!p && lockedNow.has(p.club);
+  };
+  /** Aplica uma edição da escalação recusando qualquer transição que tire
+   *  ou ponha um jogador travado. Devolve se a edição foi aplicada. */
+  const applyEdit = (next: GameState): boolean => {
+    if (next === g) return false;
+    const before = draft ? draft.lineup : g.lineup;
+    const after = draft ? (next.drafts[view]?.lineup ?? []) : next.lineup;
+    for (const id of before) if (id && !after.includes(id) && isLockedId(id)) return false;
+    for (const id of after) if (id && !before.includes(id) && isLockedId(id)) return false;
+    setG(next);
+    return true;
+  };
+
   const slotViews: SlotView[] = slots.map((pos, i) => {
     if (past) {
       const row = past.rows[i];
@@ -299,13 +537,25 @@ function Index() {
     if (!id) return { pos, id: null, price: 0, note: null, diff: null };
     const price = priceOf(id, g.notes);
     const bought = draft ? draft.buy[id] : g.buy[id];
-    return { pos, id, price, note: lastNote(id, g.notes), diff: r2(price - (bought ?? price)) };
+    return {
+      pos,
+      id,
+      price,
+      note: lastNote(id, g.notes),
+      diff: r2(price - (bought ?? price)),
+      locked: isLockedId(id),
+    };
   });
 
   const isNarrow = () => window.matchMedia("(max-width: 1079px)").matches;
   const openSlot = (i: number) => {
     const pos = slots[i];
     if (!pos) return;
+    // Tutorial, passo 2: tocar num jogador travado no campo (e ver o
+    // cadeado / o Remover apagado no mercado) cumpre o objetivo.
+    if (tutorialStep === 2 && slotViews[i]?.locked) {
+      setTutorialProgress({ sawLock: true });
+    }
     setSel(i);
     setTab(pos);
     if (isNarrow()) setSheet(true);
@@ -328,8 +578,7 @@ function Index() {
   };
   const pick = (id: string) => {
     const next = draft ? draftBuy(g, view, sel, id) : buy(g, sel, id);
-    if (next === g) return;
-    setG(next);
+    if (next === g || !applyEdit(next)) return;
     const nl = draft ? next.drafts[view]!.lineup : next.lineup;
     const nf = draft ? next.drafts[view]!.formation : next.formation;
     const empty = nl.findIndex((x) => !x);
@@ -341,14 +590,15 @@ function Index() {
   };
   const changeFormation = (f: FormationKey) => {
     const next = draft ? draftSetFormation(g, view, f) : setFormation(g, f);
-    setG(next);
+    if (!applyEdit(next)) return;
     const all = slotPositions(f);
     const i = all.indexOf(tab);
     setSel(i >= 0 ? i : 0);
   };
+  const activeNotas = replay ? notas2026 : notas;
   const close = () => {
-    if (!notas) return;
-    const next = closeRound(g, notas[String(g.round)] ?? {});
+    if (!activeNotas) return;
+    const next = closeRound(g, activeNotas[String(g.round)] ?? {});
     setG(next);
     setView(next.round);
   };
@@ -361,20 +611,25 @@ function Index() {
 
   const market = (
     <Market
+      key={replay ? "replay2026" : "oficial"}
       g={draft ? { ...g, lineup: draft.lineup, formation: draft.formation, buy: draft.buy } : g}
       sel={sel}
       tab={tab}
       locked={!!past}
       pastEntry={past}
       draftMode={!!draft}
+      lockedClubs={lockedNow}
       onTab={pickTab}
       onPick={pick}
-      onRemove={() => setG(draft ? draftSell(g, view, sel) : sell(g, sel))}
+      onRemove={() => applyEdit(draft ? draftSell(g, view, sel) : sell(g, sel))}
       onRemovePlayer={(id) => {
         const lineup = draft ? draft.lineup : g.lineup;
         const i = lineup.indexOf(id);
-        if (i >= 0) setG(draft ? draftSell(g, view, i) : sell(g, i));
+        if (i >= 0) applyEdit(draft ? draftSell(g, view, i) : sell(g, i));
       }}
+      onLockedTap={
+        tutorialStep === 2 ? () => setTutorialProgress({ sawLock: true }) : undefined
+      }
       onBack={() => setView(g.round)}
     />
   );
@@ -382,13 +637,22 @@ function Index() {
   const panels: ReactNode[] = [];
   const roundEntry = past ?? last;
   if (roundEntry) panels.push(<RoundPanel key="rodada" entry={roundEntry} />);
-  panels.push(<LeaguePanel key="liga" g={g} league={league} />);
-  if (last) panels.push(<HistoryPanel key="hist" g={g} view={vRound} />);
+  panels.push(<LeaguePanel key="liga" g={g} league={league} replay={replay} />);
+  if (last)
+    panels.push(
+      <HistoryPanel
+        key="hist"
+        g={g}
+        view={vRound}
+        onPeek={tutorialStep === 3 ? () => setTutorialProgress({ sawPoints: true }) : undefined}
+      />,
+    );
   panels.push(<RulesPanel key="regras" />);
 
   return (
     <div className="min-h-screen bg-background text-foreground">
       <header className="sticky top-0 z-40 border-b bg-card/95 backdrop-blur">
+        <TestBanner onAdjust={() => setTestOpen(true)} onExit={exitTest} />
         <div className="mx-auto flex max-w-[1052px] items-center justify-between gap-2 px-3 pt-2 min-[1080px]:px-4">
           <div className="flex min-w-0 items-center gap-1">
             <button
@@ -544,7 +808,7 @@ function Index() {
                 type="button"
                 className={BTN}
                 disabled={draft ? draftCount === TEAM_SIZE : !live || count === TEAM_SIZE}
-                onClick={() => setG(draft ? draftAutoFill(g, view) : autoFill(g))}
+                onClick={() => applyEdit(draft ? draftAutoFill(g, view, lockedNow) : autoFill(g, lockedNow))}
               >
                 Automático
               </button>
@@ -552,7 +816,7 @@ function Index() {
                 type="button"
                 className={BTN}
                 disabled={draft ? draftCount === 0 : !live || count === 0}
-                onClick={() => setG(draft ? draftClear(g, view) : clearTeam(g))}
+                onClick={() => applyEdit(draft ? draftClear(g, view) : clearTeam(g))}
               >
                 Limpar
               </button>
@@ -566,12 +830,12 @@ function Index() {
             <button
               type="button"
               className="min-h-12 rounded-xl bg-primary px-4 py-2 text-[15px] font-black leading-tight text-primary-foreground transition-colors hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-40"
-              disabled={count < TEAM_SIZE || g.round > TOTAL_ROUNDS || !notas}
+              disabled={count < TEAM_SIZE || g.round > TOTAL_ROUNDS || !activeNotas || tutorialStep !== null}
               onClick={() => setConfirmClose(true)}
             >
               {g.round > TOTAL_ROUNDS
                 ? "Temporada encerrada"
-                : !notas
+                : !activeNotas
                   ? "Carregando notas…"
                   : `Fechar rodada ${g.round} com as notas do Sofascore`}
             </button>
@@ -587,7 +851,24 @@ function Index() {
         <div className={cn("mt-5 grid grid-cols-1 gap-5", panels.length > 2 && "min-[1080px]:grid-cols-2")}>
           {panels}
         </div>
+        {/* respiro pro balão fixo do tutorial não cobrir os painéis */}
+        {tutorialStep !== null && <div className="h-48" aria-hidden />}
       </main>
+
+      {tutorialStep !== null && replay && (
+        <TutorialBalloon
+          filledCount={count}
+          goalDone={tutorialGoal.done}
+          missing={tutorialGoal.missing}
+          onNext={() => goTutorialStep(Math.min(tutorialStep + 1, TUTORIAL_TOTAL_STEPS))}
+          onBack={() => goTutorialStep(Math.max(tutorialStep - 1, 1))}
+          onSkip={endTutorial}
+          onSeePoints={seeTutorialPoints}
+          onKeepTeam={() => setTutorialProgress({ keptTeam: true })}
+          onContinueFree={endTutorial}
+          onExit={exitTest}
+        />
+      )}
 
       {confirmClose && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-4" role="dialog" aria-modal="true">
@@ -638,10 +919,36 @@ function Index() {
         />
       )}
 
+      {testOpen && (
+        <TestModal
+          onClose={() => setTestOpen(false)}
+          onStart={(date) => {
+            startTest(date);
+            setTestOpen(false);
+          }}
+          onStartTutorial={() => {
+            startTutorial();
+            setTestOpen(false);
+          }}
+          onExit={() => {
+            exitTest();
+            setTestOpen(false);
+          }}
+        />
+      )}
+
       {accountOpen && (
         <AccountModal
           user={user}
           onClose={() => setAccountOpen(false)}
+          onTest={() => {
+            setAccountOpen(false);
+            setTestOpen(true);
+          }}
+          onTutorial={() => {
+            setAccountOpen(false);
+            startTutorial();
+          }}
           onLogin={async (email, password) => {
             const r = await fetch("/api/auth/login", {
               method: "POST",
@@ -725,10 +1032,18 @@ function Pitch({
             type="button"
             disabled={!onSlot}
             onClick={() => onSlot?.(i)}
-            aria-label={p ? `${s.pos}: ${p.name} (${p.club})` : `${s.pos}: vaga livre`}
+            aria-label={p ? `${s.pos}: ${p.name} (${p.club})${s.locked ? " — travado" : ""}` : `${s.pos}: vaga livre`}
             className="absolute w-[62px] -translate-x-1/2 -translate-y-1/2 text-center outline-hidden transition-transform enabled:hover:scale-105 focus-visible:scale-105 sm:w-[104px]"
             style={{ left: `${left}%`, top: `${rowTop[s.pos]}%` }}
           >
+            {p && s.locked && (
+              <span
+                className="absolute right-0 top-0 z-10 flex size-5 items-center justify-center rounded-full bg-destructive text-white shadow sm:right-3"
+                title="Travado: o time dele já joga nesta rodada"
+              >
+                <Lock className="size-3" />
+              </span>
+            )}
             <span
               className={cn(
                 "mx-auto flex size-10 flex-col items-center justify-center rounded-full shadow-md sm:size-12",
@@ -791,6 +1106,9 @@ function TeamModal({
   const [t, setT] = useState(tag);
   const [sh, setSh] = useState<ShieldCfg>({ ...shield });
   const [confirmReset, setConfirmReset] = useState(false);
+  // Durante o tutorial, salvar o time ou recomeçar a temporada tiraria
+  // o usuário do roteiro do guia: os dois ficam apagados até ele acabar.
+  const inTutorial = useTutorialStep() !== null;
   const inputCls =
     "h-10 w-full rounded-md border border-input bg-background px-3 text-sm outline-hidden placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring";
   const sigla = t.replace(/[^A-Za-zÀ-ÿ]/g, "").slice(0, 3).toUpperCase() || tagOf(n || "BR05");
@@ -900,6 +1218,7 @@ function TeamModal({
           <button
             type="button"
             className={cn(BTN, "flex-1 border-primary bg-primary text-primary-foreground hover:bg-primary/90")}
+            disabled={inTutorial}
             onClick={save}
           >
             Salvar alterações
@@ -920,7 +1239,8 @@ function TeamModal({
                 </button>
                 <button
                   type="button"
-                  className="min-h-10 flex-1 rounded-lg bg-destructive px-3 text-sm font-bold text-white transition-colors hover:bg-destructive/90"
+                  className="min-h-10 flex-1 rounded-lg bg-destructive px-3 text-sm font-bold text-white transition-colors hover:bg-destructive/90 disabled:opacity-40 disabled:pointer-events-none"
+                  disabled={inTutorial}
                   onClick={onReset}
                 >
                   Recomeçar do zero
@@ -930,7 +1250,8 @@ function TeamModal({
           ) : (
             <button
               type="button"
-              className="mt-4 w-full text-center text-[13px] font-bold text-destructive hover:underline"
+              className="mt-4 w-full text-center text-[13px] font-bold text-destructive hover:underline disabled:opacity-40 disabled:pointer-events-none"
+              disabled={inTutorial}
               onClick={() => setConfirmReset(true)}
             >
               Recomeçar a temporada do zero
@@ -944,16 +1265,25 @@ function TeamModal({
 function AccountModal({
   user,
   onClose,
+  onTest,
+  onTutorial,
   onLogin,
   onRegister,
   onLogout,
 }: {
   user: { name: string; email: string } | null;
   onClose: () => void;
+  onTest: () => void;
+  onTutorial: () => void;
   onLogin: (email: string, password: string) => Promise<void>;
   onRegister: (name: string, email: string, password: string) => Promise<void>;
   onLogout: () => Promise<void>;
 }) {
+  const sim = useSimClock();
+  // Durante o tutorial, as saídas do roteiro pelo modal da conta
+  // (mudar a data, refazer o tutorial, sair da conta) ficam apagadas:
+  // quem anda com o guia é o balão.
+  const inTutorial = useTutorialStep() !== null;
   const [mode, setMode] = useState<"login" | "register">("login");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -985,7 +1315,7 @@ function AccountModal({
 
   return (
     <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" role="dialog" aria-modal="true" aria-label="Conta">
-      <div className="w-full max-w-sm rounded-2xl border bg-card p-5 shadow-xl">
+      <div className="max-h-[90dvh] w-full max-w-sm overflow-y-auto rounded-2xl border bg-card p-5 shadow-xl">
         <div className="mb-1 text-lg font-black">{user ? "Sua conta" : mode === "login" ? "Entrar" : "Criar conta"}</div>
         {user ? (
           <>
@@ -999,6 +1329,7 @@ function AccountModal({
               <button
                 type="button"
                 className={BTN}
+                disabled={inTutorial}
                 onClick={async () => {
                   await onLogout();
                   onClose();
@@ -1052,6 +1383,37 @@ function AccountModal({
             </div>
           </>
         )}
+        <div className="mt-4 border-t pt-3">
+          <div className="text-xs font-extrabold uppercase tracking-wider text-muted-foreground">
+            Modo de teste
+          </div>
+          {sim.active && sim.date ? (
+            <>
+              <p className="mt-1 text-sm text-muted-foreground">
+                Teste de 2026 ativo — data simulada:{" "}
+                <b className="text-foreground">{formatSimDate(sim.date)}</b>.
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button type="button" className={BTN} disabled={inTutorial} onClick={onTest}>
+                  Mudar data
+                </button>
+                <button type="button" className={BTN} disabled={inTutorial} onClick={onTutorial}>
+                  Refazer tutorial
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="mt-1 text-sm text-muted-foreground">
+                Jogue a temporada de 2026 com as notas reais, movida por uma data simulada.
+                Seu jogo oficial não muda.
+              </p>
+              <button type="button" className={cn(BTN, "mt-2")} onClick={onTest}>
+                Testar 2026
+              </button>
+            </>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -1064,10 +1426,12 @@ function Market({
   locked,
   pastEntry,
   draftMode,
+  lockedClubs,
   onTab,
   onPick,
   onRemove,
   onRemovePlayer,
+  onLockedTap,
   onBack,
 }: {
   g: GameState;
@@ -1076,10 +1440,14 @@ function Market({
   locked: boolean;
   pastEntry?: RoundResult | undefined;
   draftMode?: boolean;
+  /** Trava por jogo: clubes que já apitaram na rodada em edição. */
+  lockedClubs: ReadonlySet<string>;
   onTab: (p: Pos) => void;
   onPick: (id: string) => void;
   onRemove: () => void;
   onRemovePlayer: (id: string) => void;
+  /** Tutorial: o usuário tocou numa linha de jogador travado. */
+  onLockedTap?: (() => void) | undefined;
   onBack: () => void;
 }) {
   const [q, setQ] = useState("");
@@ -1094,7 +1462,7 @@ function Market({
 
   const rows = useMemo(() => {
     const term = q.trim().toLowerCase();
-    return PLAYERS.filter(
+    return getActivePlayers().filter(
       (p) =>
         p.pos === tab &&
         (club === "todos" || p.club === club) &&
@@ -1114,7 +1482,7 @@ function Market({
   if (locked) {
     const roundNotes = new Map((pastEntry?.rows ?? []).map((r) => [r.id, r.note]));
     const term = q.trim().toLowerCase();
-    const lrows = PLAYERS.filter(
+    const lrows = getActivePlayers().filter(
       (p) =>
         p.pos === tab &&
         (club === "todos" || p.club === club) &&
@@ -1186,7 +1554,7 @@ function Market({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="todos">Todos os clubes</SelectItem>
-                {CLUBS.map((c) => (
+                {getActiveClubs().map((c) => (
                   <SelectItem key={c} value={c}>
                     {c}
                   </SelectItem>
@@ -1258,12 +1626,29 @@ function Market({
       <div className="space-y-2.5 p-3 pb-2.5">
         <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 pr-8 min-[1080px]:pr-0">
           <div className="min-w-0">
-            <div className={PANEL_TITLE}>Escolha um jogador</div>
-            <div className="truncate text-base font-black">
-              {tab} · {cur ? `${cur.name} (${cur.club})` : "vaga livre"}
-            </div>
+            {cur ? (
+              <>
+                <div className={PANEL_TITLE}>
+                  {tab} · {cur.club}
+                </div>
+                <div className="truncate text-base font-black">
+                  {cur.name} · {lockedClubs.has(cur.club) ? "travado" : "no time"}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className={PANEL_TITLE}>Escalar jogador</div>
+                <div className="truncate text-base font-black">{tab} · vaga livre</div>
+              </>
+            )}
           </div>
-          <button type="button" className={cn(BTN, "h-8")} disabled={!cur} onClick={onRemove}>
+          <button
+            type="button"
+            className={cn(BTN, "h-8")}
+            disabled={!cur || lockedClubs.has(cur.club)}
+            title={cur && lockedClubs.has(cur.club) ? "Travado: o time dele já joga nesta rodada" : undefined}
+            onClick={onRemove}
+          >
             Remover
           </button>
         </div>
@@ -1311,7 +1696,7 @@ function Market({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="todos">Todos os clubes</SelectItem>
-              {CLUBS.map((c) => (
+              {getActiveClubs().map((c) => (
                 <SelectItem key={c} value={c}>
                   {c}
                 </SelectItem>
@@ -1345,18 +1730,25 @@ function Market({
         )}
         {rows.map(({ p, price, games, last }) => {
           const mine = inTeam.has(p.id);
-          const over = !mine && price > budget + 1e-9;
-          const status = mine
-            ? "no seu time"
-            : over
-              ? "acima do orçamento"
-              : games === 0
-                ? "ainda não pontuou"
-                : `última nota ${fmt(last ?? 0, 1)}`;
+          const plocked = lockedClubs.has(p.club);
+          const over = !mine && !plocked && price > budget + 1e-9;
+          const status = plocked
+            ? "travado · o time já joga"
+            : mine
+              ? "no seu time"
+              : over
+                ? "acima do orçamento"
+                : games === 0
+                  ? "ainda não pontuou"
+                  : `última nota ${fmt(last ?? 0, 1)}`;
           return (
             <li
               key={p.id}
-              className="grid h-[52px] grid-cols-[40px_minmax(0,1fr)_auto_auto] items-center gap-2.5 border-b px-3 last:border-b-0"
+              onClick={plocked && onLockedTap ? onLockedTap : undefined}
+              className={cn(
+                "grid h-[52px] grid-cols-[40px_minmax(0,1fr)_auto_auto] items-center gap-2.5 border-b px-3 last:border-b-0",
+                plocked && onLockedTap && "cursor-pointer",
+              )}
             >
               <span className="rounded bg-muted py-1 text-center text-[11px] font-black">{p.club}</span>
               <span className="min-w-0 leading-tight">
@@ -1366,7 +1758,15 @@ function Market({
                 </span>
               </span>
               <span className="text-sm font-black text-money tabular-nums">{fmt(price)}</span>
-              {mine ? (
+              {plocked ? (
+                <span
+                  className="inline-flex h-8 items-center gap-1 rounded-md bg-muted px-2.5 text-xs font-black text-muted-foreground"
+                  title="Travado: o time dele já joga nesta rodada"
+                >
+                  <Lock className="size-3.5" />
+                  Travado
+                </span>
+              ) : mine ? (
                 <button
                   type="button"
                   onClick={() => onRemovePlayer(p.id)}
@@ -1394,9 +1794,19 @@ function Market({
   );
 }
 
-function Panel({ title, aside, children }: { title: string; aside?: ReactNode; children: ReactNode }) {
+function Panel({
+  title,
+  aside,
+  id,
+  children,
+}: {
+  title: string;
+  aside?: ReactNode;
+  id?: string;
+  children: ReactNode;
+}) {
   return (
-    <section className="rounded-xl border bg-card p-4">
+    <section id={id} className={cn("rounded-xl border bg-card p-4", id && "scroll-mt-44")}>
       <div className="mb-3 flex items-baseline justify-between gap-3">
         <h2 className={PANEL_TITLE}>{title}</h2>
         {aside && <span className="text-xs text-muted-foreground tabular-nums">{aside}</span>}
@@ -1408,7 +1818,7 @@ function Panel({ title, aside, children }: { title: string; aside?: ReactNode; c
 
 function RoundPanel({ entry }: { entry: RoundResult }) {
   return (
-    <Panel title={`Rodada ${entry.round}`} aside={`${fmt(entry.points, 1)} pts · nota · variação de preço`}>
+    <Panel id="detalhe-rodada" title={`Rodada ${entry.round}`} aside={`${fmt(entry.points, 1)} pts · nota · variação de preço`}>
       <ul className="divide-y text-sm">
         {entry.rows.map((r) => {
           const p = getPlayer(r.id);
@@ -1444,9 +1854,46 @@ type LeagueTeam = {
   roundsDetail?: { points: number | null; formation?: string; rows: { id: string; note: number | null }[] }[];
 };
 
-function LeaguePanel({ g, league }: { g: GameState; league?: LeagueTeam[] | null }) {
+function LeaguePanel({
+  g,
+  league,
+  replay,
+}: {
+  g: GameState;
+  league?: LeagueTeam[] | null;
+  replay?: boolean;
+}) {
   const [sel, setSel] = useState<LeagueTeam | null>(null);
   const [selRound, setSelRound] = useState<number | null>(null);
+  if (replay) {
+    // Liga do Replay 2026: só o time do replay, com os pontos e o
+    // patrimônio reais dele. A liga do servidor não entra neste modo.
+    const total = seasonPoints(g);
+    const lastEntry = g.history[g.history.length - 1];
+    const patrimony = r2(g.cash + teamValue(g));
+    return (
+      <Panel title="Liga do Replay 2026" aside="última · total">
+        <ol className="divide-y text-sm">
+          <li className="grid grid-cols-[20px_40px_minmax(0,1fr)_48px_56px] items-center gap-2.5 py-1.5 font-black text-primary">
+            <span className="text-center text-xs font-bold text-muted-foreground tabular-nums">1</span>
+            <span className="flex justify-center">
+              <ShieldSVG cfg={g.shield ?? DEFAULT_SHIELD} initials={g.tag || tagOf(g.teamName)} size={30} />
+            </span>
+            <span className="truncate font-semibold">{g.teamName}</span>
+            <span className="text-right text-muted-foreground tabular-nums">
+              {lastEntry ? fmt(lastEntry.points, 1) : "–"}
+            </span>
+            <span className="text-right font-black tabular-nums">{fmt(total, 1)}</span>
+          </li>
+        </ol>
+        <p className="mt-2 text-xs text-muted-foreground tabular-nums">
+          {g.history.length} {g.history.length === 1 ? "rodada pontuada" : "rodadas pontuadas"} ·
+          patrimônio <b className="text-foreground">Br$ {fmt(patrimony)}</b> (caixa + time) ·
+          temporada de teste com as notas reais do BR26 — não vale pra liga oficial.
+        </p>
+      </Panel>
+    );
+  }
   if (league && league.length > 0) {
     const best = sel?.scores && sel.scores.length ? Math.max(...sel.scores) : null;
     const detail = sel && selRound !== null ? sel.roundsDetail?.[selRound] : undefined;
@@ -1594,7 +2041,16 @@ function LeaguePanel({ g, league }: { g: GameState; league?: LeagueTeam[] | null
   );
 }
 
-function HistoryPanel({ g, view }: { g: GameState; view: number }) {
+function HistoryPanel({
+  g,
+  view,
+  onPeek,
+}: {
+  g: GameState;
+  view: number;
+  /** Tutorial: o usuário olhou os pontos de uma rodada no gráfico. */
+  onPeek?: (() => void) | undefined;
+}) {
   const [hover, setHover] = useState<number | null>(null);
   const pts = g.history.map((h) => h.points);
   const best = g.history.reduce((a, b) => (b.points > a.points ? b : a));
@@ -1602,7 +2058,7 @@ function HistoryPanel({ g, view }: { g: GameState; view: number }) {
   const max = Math.max(...pts, 1);
   const active = hover !== null ? g.history.find((h) => h.round === hover) : undefined;
   return (
-    <Panel title="Histórico">
+    <Panel id="historico" title="Histórico">
       <div className="mb-1 flex h-5 items-center text-xs font-bold tabular-nums" aria-live="polite">
         {active ? (
           <span>
@@ -1620,9 +2076,15 @@ function HistoryPanel({ g, view }: { g: GameState; view: number }) {
               key={h.round}
               className="flex min-w-0 flex-1 cursor-pointer flex-col items-center gap-1"
               title={`Rodada ${h.round}: ${fmt(h.points, 1)} pts`}
-              onMouseEnter={() => setHover(h.round)}
+              onMouseEnter={() => {
+                setHover(h.round);
+                onPeek?.();
+              }}
               onMouseLeave={() => setHover(null)}
-              onClick={() => setHover(hover === h.round ? null : h.round)}
+              onClick={() => {
+                setHover(hover === h.round ? null : h.round);
+                onPeek?.();
+              }}
             >
               <div
                 className={cn(
